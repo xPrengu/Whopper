@@ -70,6 +70,7 @@ fun HomeScreen(
     onOpenProject: (String) -> Unit,
     onCreateProject: (String) -> Unit,
     onOpenAccount: () -> Unit,
+    onOpenAiClips: () -> Unit,
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as OpenCutApp
@@ -165,14 +166,12 @@ fun HomeScreen(
                     Text(stringResource(R.string.home_new_project))
                 }
                 OutlinedButton(
-                    onClick = {
-                        scope.launch { projects = app.projectStore.listProjects() }
-                    },
+                    onClick = onOpenAiClips,
                     modifier = Modifier.weight(1f),
                 ) {
                     Icon(Icons.Default.Movie, contentDescription = null)
                     Spacer(Modifier.width(8.dp))
-                    Text(stringResource(R.string.home_refresh))
+                    Text("Find highlights")
                 }
             }
 
