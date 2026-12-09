@@ -1,21 +1,33 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# ---------------------------------------------------------------------------
+# OpenCut release rules (R8: shrink, optimise, obfuscate)
+# ---------------------------------------------------------------------------
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Metadata that reflection, Compose and kotlinx.serialization rely on.
+-keepattributes *Annotation*, InnerClasses, EnclosingMethod, Signature, Exceptions
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
+# kotlinx.serialization: generated serializers are looked up through the
+# companion object, so both the companion and the serializer must survive.
+-keepclassmembers class com.zaitxcode.opencut.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.zaitxcode.opencut.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep,includedescriptorclasses class com.zaitxcode.opencut.**$$serializer {
+    *;
+}
 
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# The application, activities, services and providers are kept by the manifest.
+-keep class com.zaitxcode.opencut.OpenCutApp { *; }
+
+# Coroutines internals are safe to leave to the library's own rules.
+-dontwarn org.jetbrains.annotations.**
+-dontwarn kotlinx.serialization.**
+
+# Keep line numbers so a release crash report is still readable, but hide the
+# original file names.
+-keepattributes SourceFile, LineNumberTable
+-renamesourcefileattribute SourceFile
+
+# Treat warnings as warnings: the build must not fail on optional references.
+-ignorewarnings
