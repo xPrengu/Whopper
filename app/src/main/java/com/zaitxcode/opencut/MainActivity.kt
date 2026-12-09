@@ -26,6 +26,7 @@ import androidx.navigation.navArgument
 import com.zaitxcode.opencut.core.i18n.LocaleContext
 import com.zaitxcode.opencut.ui.account.AccountScreen
 import com.zaitxcode.opencut.ui.account.OnboardingScreen
+import com.zaitxcode.opencut.ui.ai.ClipAnalysisScreen
 import com.zaitxcode.opencut.ui.editor.EditorScreen
 import com.zaitxcode.opencut.ui.export.ExportScreen
 import com.zaitxcode.opencut.ui.home.HomeScreen
@@ -37,6 +38,7 @@ object Routes {
     const val ONBOARDING = "onboarding"
     const val HOME = "home"
     const val ACCOUNT = "account"
+    const val AI_CLIPS = "ai-clips"
     const val EDITOR = "editor/{projectId}"
     const val EXPORT = "export/{projectId}"
 
@@ -116,6 +118,14 @@ private fun OpenCutNavHost() {
                 onOpenProject = { projectId -> navController.navigate(Routes.editor(projectId)) },
                 onCreateProject = { projectId -> navController.navigate(Routes.editor(projectId)) },
                 onOpenAccount = { navController.navigate(Routes.ACCOUNT) },
+                onOpenAiClips = { navController.navigate(Routes.AI_CLIPS) },
+            )
+        }
+
+        composable(Routes.AI_CLIPS) {
+            ClipAnalysisScreen(
+                onBack = { navController.popBackStack() },
+                onOpenProject = { projectId -> navController.navigate(Routes.editor(projectId)) },
             )
         }
 
