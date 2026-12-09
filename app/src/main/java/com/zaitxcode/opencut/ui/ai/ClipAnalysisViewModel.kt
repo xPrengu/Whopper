@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import app.naz.whispernote.core.ModelCatalog
 import com.zaitxcode.opencut.core.ai.HighlightCandidate
 import com.zaitxcode.opencut.core.ai.HighlightDetector
+import com.zaitxcode.opencut.core.ai.HighlightSourceRangeCalculator
 import com.zaitxcode.opencut.core.ai.LocalTranscriber
 import com.zaitxcode.opencut.core.ai.TranscriptionResult
 import com.zaitxcode.opencut.core.ai.TranscriptionStage
@@ -19,7 +20,6 @@ import com.zaitxcode.opencut.core.model.Clip
 import com.zaitxcode.opencut.core.model.Material
 import com.zaitxcode.opencut.core.model.MaterialKind
 import com.zaitxcode.opencut.core.model.MaterialLibrary
-import com.zaitxcode.opencut.core.model.Project
 import com.zaitxcode.opencut.core.model.Segment
 import com.zaitxcode.opencut.core.model.TimeRange
 import com.zaitxcode.opencut.core.model.Track
@@ -41,6 +41,7 @@ import java.util.UUID
 data class ClipAnalysisUiState(
     val source: Uri? = null,
     val sourceName: String = "",
+    val sourcePersisted: Boolean = false,
     val modelId: String = "tiny",
     val stage: TranscriptionStage? = null,
     val progress: Int = 0,
@@ -57,7 +58,7 @@ class ClipAnalysisViewModel(application: Application) : AndroidViewModel(applica
     private val projectStore = ProjectStore(application)
     private var analysisJob: Job? = null
 
-    fun selectSource(uri: Uri) {
+    fun selectSource(uri: Uri, persistablePermission: Boolean = false) {
         analysisJob?.cancel()
         viewModelScope.launch(Dispatchers.IO) {
             val name = runCatching {
@@ -72,6 +73,7 @@ class ClipAnalysisViewModel(application: Application) : AndroidViewModel(applica
             _state.value = ClipAnalysisUiState(
                 source = uri,
                 sourceName = name,
+                sourcePersisted = persistablePermission,
                 modelId = _state.value.modelId,
             )
         }
@@ -139,41 +141,55 @@ class ClipAnalysisViewModel(application: Application) : AndroidViewModel(applica
     }
 
     suspend fun createProjectFor(candidate: HighlightCandidate): String = withContext(Dispatchers.IO) {
-        val sourceUri = _state.value.source ?: error("Select a video first.")
-        val result = _state.value.result ?: error("Analyze the video first.")
+        val selected = _state.value
+        val sourceUri = selected.source ?: error("Select a video first.")
+        val result = selected.result ?: error("Analyze the video first.")
         val app = getApplication<Application>()
-        val mediaDir = File(app.filesDir, "media").apply { mkdirs() }
-        val extension = app.contentResolver.getType(sourceUri)?.substringAfter('/')?.takeIf {
-            it.matches(Regex("[A-Za-z0-9]{2,5}"))
-        } ?: sourceUri.lastPathSegment?.substringAfterLast('.', "")?.takeIf {
-            it.matches(Regex("[A-Za-z0-9]{2,5}"))
-        } ?: "mp4"
-        val file = File(mediaDir, UUID.randomUUID().toString() + "." + extension)
-        app.contentResolver.openInputStream(sourceUri)?.use { input ->
-            file.outputStream().use { output -> input.copyTo(output) }
-        } ?: error("Could not copy the selected video into Whopper storage.")
+
+        // The highlight was ranked against this exact decoded-audio duration.
+        // Keep that valid range; do not shorten it using a second probe of a copied Uri.
+        val sourceRange = HighlightSourceRangeCalculator.calculate(candidate, result.durationMs)
+        val info = MediaProbe.probe(app, sourceUri)
+            ?: error("Whopper could not read the selected source video.")
+        require(info.kind == MediaKind.VIDEO) { "The selected file is not a video." }
+
+        // OpenDocument grants persistable read access on supported document providers.
+        // Referencing that URI avoids copying a potentially multi-gigabyte source file
+        // just to create a short clip project. Fall back to an app-private copy only
+        // when the provider did not grant persistable access.
+        var ownedCopy: File? = null
+        val materialUri = if (selected.sourcePersisted) {
+            sourceUri
+        } else {
+            val mediaDir = File(app.filesDir, "media").apply { mkdirs() }
+            val mime = app.contentResolver.getType(sourceUri).orEmpty()
+            val extension = mime.substringAfter('/', "").takeIf {
+                it.matches(Regex("[A-Za-z0-9]{2,5}"))
+            } ?: sourceUri.lastPathSegment?.substringAfterLast('.', "")?.takeIf {
+                it.matches(Regex("[A-Za-z0-9]{2,5}"))
+            } ?: "mp4"
+            val file = File(mediaDir, UUID.randomUUID().toString() + "." + extension)
+            app.contentResolver.openInputStream(sourceUri)?.use { input ->
+                file.outputStream().use { output -> input.copyTo(output) }
+            } ?: error("Could not copy the selected video into Whopper storage.")
+            require(file.length() > 0L) { "The selected video could not be copied." }
+            ownedCopy = file
+            Uri.fromFile(file)
+        }
 
         try {
-            val localUri = Uri.fromFile(file)
-            val info = MediaProbe.probe(app, localUri) ?: error("Whopper could not read the selected video.")
-            require(info.kind == MediaKind.VIDEO) { "The selected file is not a video." }
-
-            val startUs = candidate.startMs * 1_000L
-            val availableUs = (info.durationUs - startUs).coerceAtLeast(0L)
-            val durationUs = minOf(candidate.durationMs * 1_000L, availableUs)
-            require(durationUs >= 100_000L) { "The selected highlight is too short to edit." }
-
-            val projectBase = newProject(
-                name = "Whopper clip · ${_state.value.sourceName.take(28)}",
-                canvas = Canvas(width = 1080, height = 1920, ratio = "9:16"),
-            )
             val materialId = UUID.randomUUID().toString()
+            val materialDurationUs = maxOf(
+                info.durationUs,
+                result.durationMs * 1_000L,
+                sourceRange.endUs,
+            )
             val material = Material(
                 id = materialId,
                 kind = MaterialKind.VIDEO,
-                path = localUri.toString(),
-                name = _state.value.sourceName,
-                durationUs = info.durationUs,
+                path = materialUri.toString(),
+                name = selected.sourceName,
+                durationUs = materialDurationUs,
                 width = info.displayWidth,
                 height = info.displayHeight,
                 frameRate = info.frameRate,
@@ -182,8 +198,11 @@ class ClipAnalysisViewModel(application: Application) : AndroidViewModel(applica
             val segment = Segment(
                 id = UUID.randomUUID().toString(),
                 materialId = materialId,
-                source = TimeRange(start = startUs, duration = durationUs),
-                target = TimeRange(start = 0L, duration = durationUs),
+                source = TimeRange(
+                    start = sourceRange.startUs,
+                    duration = sourceRange.durationUs,
+                ),
+                target = TimeRange(start = 0L, duration = sourceRange.durationUs),
             )
             val videoTrack = Track(
                 id = UUID.randomUUID().toString(),
@@ -191,12 +210,13 @@ class ClipAnalysisViewModel(application: Application) : AndroidViewModel(applica
                 segments = listOf(segment),
             )
 
-            // Add the transcript as editable lower-third caption layers.
-            // These remain ordinary text materials, so the user can restyle or remove them.
+            // Transcript lines become editable text layers, aligned to the clip's timeline.
             val captionMaterials = mutableListOf<Material>()
+            val clipStartMs = sourceRange.startUs / 1_000L
+            val clipEndMs = sourceRange.endUs / 1_000L
             val captionSegments = result.segments.mapNotNull { spoken ->
-                val clippedStart = maxOf(candidate.startMs, spoken.startMs)
-                val clippedEnd = minOf(candidate.endMs, spoken.endMs)
+                val clippedStart = maxOf(clipStartMs, spoken.startMs)
+                val clippedEnd = minOf(clipEndMs, spoken.endMs)
                 if (clippedEnd - clippedStart < 120L || spoken.text.isBlank()) return@mapNotNull null
                 val captionDurationUs = (clippedEnd - clippedStart) * 1_000L
                 val captionMaterialId = UUID.randomUUID().toString()
@@ -212,7 +232,7 @@ class ClipAnalysisViewModel(application: Application) : AndroidViewModel(applica
                     materialId = captionMaterialId,
                     source = TimeRange(0L, captionDurationUs),
                     target = TimeRange(
-                        start = (clippedStart - candidate.startMs) * 1_000L,
+                        start = (clippedStart - clipStartMs) * 1_000L,
                         duration = captionDurationUs,
                     ),
                     clip = Clip(transform = Transform(x = 0f, y = -0.30f)),
@@ -228,19 +248,23 @@ class ClipAnalysisViewModel(application: Application) : AndroidViewModel(applica
                     ))
                 }
             }
-            val project = projectBase.copy(
+
+            val project = newProject(
+                name = "Whopper clip · ${selected.sourceName.take(28)}",
+                canvas = Canvas(width = 1080, height = 1920, ratio = "9:16"),
+            ).copy(
                 tracks = tracks,
                 materials = MaterialLibrary(
                     videos = listOf(material),
                     texts = captionMaterials,
                 ),
-                durationUs = durationUs,
+                durationUs = sourceRange.durationUs,
                 updatedAt = System.currentTimeMillis(),
             )
             check(projectStore.writeProject(project)) { "Could not save the new clip project." }
             project.id
         } catch (e: Exception) {
-            file.delete()
+            ownedCopy?.delete()
             throw e
         }
     }
