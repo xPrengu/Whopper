@@ -1,7 +1,6 @@
 package com.zaitxcode.opencut.ui.ai
 
 import android.app.Application
-import android.content.ContentValues
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
@@ -16,6 +15,7 @@ import com.zaitxcode.opencut.core.editor.newProject
 import com.zaitxcode.opencut.core.media.MediaKind
 import com.zaitxcode.opencut.core.media.MediaProbe
 import com.zaitxcode.opencut.core.model.Canvas
+import com.zaitxcode.opencut.core.model.Clip
 import com.zaitxcode.opencut.core.model.Material
 import com.zaitxcode.opencut.core.model.MaterialKind
 import com.zaitxcode.opencut.core.model.MaterialLibrary
@@ -24,6 +24,7 @@ import com.zaitxcode.opencut.core.model.Segment
 import com.zaitxcode.opencut.core.model.TimeRange
 import com.zaitxcode.opencut.core.model.Track
 import com.zaitxcode.opencut.core.model.TrackType
+import com.zaitxcode.opencut.core.model.Transform
 import com.zaitxcode.opencut.core.store.ProjectStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -189,9 +190,50 @@ class ClipAnalysisViewModel(application: Application) : AndroidViewModel(applica
                 type = TrackType.VIDEO,
                 segments = listOf(segment),
             )
+
+            // Add the transcript as editable lower-third caption layers.
+            // These remain ordinary text materials, so the user can restyle or remove them.
+            val captionMaterials = mutableListOf<Material>()
+            val captionSegments = result.segments.mapNotNull { spoken ->
+                val clippedStart = maxOf(candidate.startMs, spoken.startMs)
+                val clippedEnd = minOf(candidate.endMs, spoken.endMs)
+                if (clippedEnd - clippedStart < 120L || spoken.text.isBlank()) return@mapNotNull null
+                val captionDurationUs = (clippedEnd - clippedStart) * 1_000L
+                val captionMaterialId = UUID.randomUUID().toString()
+                captionMaterials += Material(
+                    id = captionMaterialId,
+                    kind = MaterialKind.TEXT,
+                    name = spoken.text.take(24),
+                    content = spoken.text.trim(),
+                    durationUs = captionDurationUs,
+                )
+                Segment(
+                    id = UUID.randomUUID().toString(),
+                    materialId = captionMaterialId,
+                    source = TimeRange(0L, captionDurationUs),
+                    target = TimeRange(
+                        start = (clippedStart - candidate.startMs) * 1_000L,
+                        duration = captionDurationUs,
+                    ),
+                    clip = Clip(transform = Transform(x = 0f, y = -0.30f)),
+                )
+            }
+            val tracks = buildList {
+                add(videoTrack)
+                if (captionSegments.isNotEmpty()) {
+                    add(Track(
+                        id = UUID.randomUUID().toString(),
+                        type = TrackType.TEXT,
+                        segments = captionSegments,
+                    ))
+                }
+            }
             val project = projectBase.copy(
-                tracks = listOf(videoTrack),
-                materials = MaterialLibrary(videos = listOf(material)),
+                tracks = tracks,
+                materials = MaterialLibrary(
+                    videos = listOf(material),
+                    texts = captionMaterials,
+                ),
                 durationUs = durationUs,
                 updatedAt = System.currentTimeMillis(),
             )
