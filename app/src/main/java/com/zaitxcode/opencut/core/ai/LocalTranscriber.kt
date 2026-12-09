@@ -49,8 +49,9 @@ class LocalTranscriber(context: Context) {
         onStage: (TranscriptionStage, Int) -> Unit = { _, _ -> },
         isCancelled: () -> Boolean = { false },
     ): TranscriptionResult = withContext(Dispatchers.IO) {
+        val cancellationCheck = isCancelled
         coroutineContext.ensureActive()
-        check(!isCancelled()) { "Analysis cancelled." }
+        check(!cancellationCheck()) { "Analysis cancelled." }
 
         val modelFile = modelManager.file(modelId)
         if (!modelManager.ready(modelId)) {
@@ -61,18 +62,18 @@ class LocalTranscriber(context: Context) {
         }
 
         coroutineContext.ensureActive()
-        check(!isCancelled()) { "Analysis cancelled." }
+        check(!cancellationCheck()) { "Analysis cancelled." }
 
-        val pcm = File(appContext.cacheDir, "whopper_audio_\u0024{UUID.randomUUID()}.f32")
+        val pcm = File(appContext.cacheDir, "whopper_audio_" + UUID.randomUUID().toString() + ".f32")
         try {
             onStage(TranscriptionStage.PREPARING_AUDIO, 0)
             val durationMs = audioDecoder.decode(
                 uri = source,
                 output = pcm,
-                cancelled = isCancelled,
+                cancelled = cancellationCheck,
             )
             coroutineContext.ensureActive()
-            check(!isCancelled()) { "Analysis cancelled." }
+            check(!cancellationCheck()) { "Analysis cancelled." }
 
             val output = mutableListOf<TranscriptSegment>()
             var detectedLanguage = language
@@ -101,7 +102,7 @@ class LocalTranscriber(context: Context) {
                                 detectedLanguage = language
                             }
 
-                            override fun isCancelled(): Boolean = isCancelled()
+                            override fun isCancelled(): Boolean = cancellationCheck()
                         },
                         vadModel = if (modelManager.skipSilence && modelManager.vadReady) {
                             modelManager.vadFile.absolutePath
