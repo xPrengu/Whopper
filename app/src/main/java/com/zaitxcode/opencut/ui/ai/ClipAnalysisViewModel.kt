@@ -1,0 +1,205 @@
+package com.zaitxcode.opencut.ui.ai
+
+import android.app.Application
+import android.content.ContentValues
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import app.naz.whispernote.core.ModelCatalog
+import com.zaitxcode.opencut.core.ai.HighlightCandidate
+import com.zaitxcode.opencut.core.ai.HighlightDetector
+import com.zaitxcode.opencut.core.ai.LocalTranscriber
+import com.zaitxcode.opencut.core.ai.TranscriptionResult
+import com.zaitxcode.opencut.core.ai.TranscriptionStage
+import com.zaitxcode.opencut.core.editor.newProject
+import com.zaitxcode.opencut.core.media.MediaKind
+import com.zaitxcode.opencut.core.media.MediaProbe
+import com.zaitxcode.opencut.core.model.Canvas
+import com.zaitxcode.opencut.core.model.Material
+import com.zaitxcode.opencut.core.model.MaterialKind
+import com.zaitxcode.opencut.core.model.MaterialLibrary
+import com.zaitxcode.opencut.core.model.Project
+import com.zaitxcode.opencut.core.model.Segment
+import com.zaitxcode.opencut.core.model.TimeRange
+import com.zaitxcode.opencut.core.model.Track
+import com.zaitxcode.opencut.core.model.TrackType
+import com.zaitxcode.opencut.core.store.ProjectStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+
+data class ClipAnalysisUiState(
+    val source: Uri? = null,
+    val sourceName: String = "",
+    val modelId: String = "tiny",
+    val stage: TranscriptionStage? = null,
+    val progress: Int = 0,
+    val busy: Boolean = false,
+    val error: String? = null,
+    val result: TranscriptionResult? = null,
+    val candidates: List<HighlightCandidate> = emptyList(),
+)
+
+class ClipAnalysisViewModel(application: Application) : AndroidViewModel(application) {
+    private val _state = MutableStateFlow(ClipAnalysisUiState())
+    val state: StateFlow<ClipAnalysisUiState> = _state.asStateFlow()
+    val models = ModelCatalog.models
+    private val projectStore = ProjectStore(application)
+    private var analysisJob: Job? = null
+
+    fun selectSource(uri: Uri) {
+        analysisJob?.cancel()
+        viewModelScope.launch(Dispatchers.IO) {
+            val name = runCatching {
+                getApplication<Application>().contentResolver.query(
+                    uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                }
+            }.getOrNull().orEmpty().ifBlank {
+                uri.lastPathSegment?.substringAfterLast('/')?.substringBeforeLast('.') ?: "Selected video"
+            }
+            _state.value = ClipAnalysisUiState(
+                source = uri,
+                sourceName = name,
+                modelId = _state.value.modelId,
+            )
+        }
+    }
+
+    fun selectModel(modelId: String) {
+        if (models.none { it.id == modelId }) return
+        _state.value = _state.value.copy(modelId = modelId, error = null)
+    }
+
+    fun analyze() {
+        val source = _state.value.source ?: return
+        if (_state.value.busy) return
+        analysisJob?.cancel()
+        analysisJob = viewModelScope.launch {
+            val job = currentCoroutineContext()[Job]
+            _state.value = _state.value.copy(
+                busy = true,
+                progress = 0,
+                stage = TranscriptionStage.DOWNLOADING_MODEL,
+                error = null,
+                result = null,
+                candidates = emptyList(),
+            )
+            try {
+                val transcriber = LocalTranscriber(getApplication())
+                val result = transcriber.transcribe(
+                    source = source,
+                    modelId = _state.value.modelId,
+                    onStage = { stage, percent ->
+                        _state.value = _state.value.copy(stage = stage, progress = percent)
+                    },
+                    isCancelled = { job?.isActive == false },
+                )
+                currentCoroutineContext().ensureActive()
+                val highlights = withContext(Dispatchers.Default) {
+                    HighlightDetector.rank(result.segments, result.durationMs)
+                }
+                _state.value = _state.value.copy(
+                    busy = false,
+                    stage = null,
+                    progress = 100,
+                    result = result,
+                    candidates = highlights,
+                    error = if (highlights.isEmpty()) {
+                        "No strong highlight suggestions were found. Try a different model or video."
+                    } else null,
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                _state.value = _state.value.copy(busy = false, stage = null)
+                throw e
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(
+                    busy = false,
+                    stage = null,
+                    error = e.message ?: "Analysis failed. Check the file and try again.",
+                )
+            }
+        }
+    }
+
+    fun cancel() {
+        analysisJob?.cancel()
+        _state.value = _state.value.copy(busy = false, stage = null)
+    }
+
+    suspend fun createProjectFor(candidate: HighlightCandidate): String = withContext(Dispatchers.IO) {
+        val sourceUri = _state.value.source ?: error("Select a video first.")
+        val result = _state.value.result ?: error("Analyze the video first.")
+        val app = getApplication<Application>()
+        val mediaDir = File(app.filesDir, "media").apply { mkdirs() }
+        val extension = app.contentResolver.getType(sourceUri)?.substringAfter('/')?.takeIf {
+            it.matches(Regex("[A-Za-z0-9]{2,5}"))
+        } ?: sourceUri.lastPathSegment?.substringAfterLast('.', "")?.takeIf {
+            it.matches(Regex("[A-Za-z0-9]{2,5}"))
+        } ?: "mp4"
+        val file = File(mediaDir, UUID.randomUUID().toString() + "." + extension)
+        app.contentResolver.openInputStream(sourceUri)?.use { input ->
+            file.outputStream().use { output -> input.copyTo(output) }
+        } ?: error("Could not copy the selected video into Whopper storage.")
+
+        try {
+            val localUri = Uri.fromFile(file)
+            val info = MediaProbe.probe(app, localUri) ?: error("Whopper could not read the selected video.")
+            require(info.kind == MediaKind.VIDEO) { "The selected file is not a video." }
+
+            val startUs = candidate.startMs * 1_000L
+            val availableUs = (info.durationUs - startUs).coerceAtLeast(0L)
+            val durationUs = minOf(candidate.durationMs * 1_000L, availableUs)
+            require(durationUs >= 100_000L) { "The selected highlight is too short to edit." }
+
+            val projectBase = newProject(
+                name = "Whopper clip · ${_state.value.sourceName.take(28)}",
+                canvas = Canvas(width = 1080, height = 1920, ratio = "9:16"),
+            )
+            val materialId = UUID.randomUUID().toString()
+            val material = Material(
+                id = materialId,
+                kind = MaterialKind.VIDEO,
+                path = localUri.toString(),
+                name = _state.value.sourceName,
+                durationUs = info.durationUs,
+                width = info.displayWidth,
+                height = info.displayHeight,
+                frameRate = info.frameRate,
+                hasAudio = info.hasAudio,
+            )
+            val segment = Segment(
+                id = UUID.randomUUID().toString(),
+                materialId = materialId,
+                source = TimeRange(start = startUs, duration = durationUs),
+                target = TimeRange(start = 0L, duration = durationUs),
+            )
+            val videoTrack = Track(
+                id = UUID.randomUUID().toString(),
+                type = TrackType.VIDEO,
+                segments = listOf(segment),
+            )
+            val project = projectBase.copy(
+                tracks = listOf(videoTrack),
+                materials = MaterialLibrary(videos = listOf(material)),
+                durationUs = durationUs,
+                updatedAt = System.currentTimeMillis(),
+            )
+            check(projectStore.writeProject(project)) { "Could not save the new clip project." }
+            project.id
+        } catch (e: Exception) {
+            file.delete()
+            throw e
+        }
+    }
+}
